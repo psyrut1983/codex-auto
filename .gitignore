@@ -1,0 +1,7 @@
+.router-memory/
+*.log
+*.exe
+node_modules/
+.env*
+*.lnk
+*.bak
