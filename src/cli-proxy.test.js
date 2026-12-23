@@ -4,6 +4,8 @@ import { CliProxy,              } from "./cli-proxy.js";
 import { authorized, childEnvironment, frontendArgs, TOKEN_ENV } from "./cli-security.js";
                                         
 import { JsonObjectStream } from "./cli-json-stream.js";
+import { CONTINUATION, DISPATCH_NOTE, TRIAGE_INSTRUCTIONS, displayItem, lunaThreadParams, planLunaTurn } from "./luna-dispatch.js";
+import { DEFAULT_MODELS } from "./router.js";
 
 test("stdio JSON survives chunking, embedded Unicode line separators and multi-line objects", () => {
   const messages        = [];
@@ -129,6 +131,112 @@ function harness(options                                                     = {
     ack(index = 0, turnId = "turn") { const sent = backend.filter((m) => m.method === "turn/start")[index]; proxy.backend({ id: sent.id, result: { turn: { id: turnId, status: "inProgress" } } }); },
     complete(turnId = "turn", threadId = "same") { proxy.backend({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } }); },
   };
+}
+
+const lunaModels = Object.values(DEFAULT_MODELS).map(model => ({
+  model, supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort })),
+}));
+const part = text => ({ type: "text", text, text_elements: [] });
+
+test("v4 preserves effective instructions and appends the role only once", async () => {
+  const config = { developer_instructions: "project" };
+  const fromConfig = await lunaThreadParams({ config });
+  assert.equal(fromConfig.developerInstructions, "project\n\n" + TRIAGE_INSTRUCTIONS);
+  const explicit = await lunaThreadParams({ config, developerInstructions: "client" });
+  assert.equal(explicit.developerInstructions, "client\n\n" + TRIAGE_INSTRUCTIONS);
+  assert.deepEqual(await lunaThreadParams(explicit), explicit);
+  assert.equal((await lunaThreadParams({}, () => ({config:{}}))).developerInstructions, TRIAGE_INSTRUCTIONS);
+  await assert.rejects(lunaThreadParams({}, () => ({})));
+  assert.ok(TRIAGE_INSTRUCTIONS.includes(DISPATCH_NOTE));
+});
+
+for (const method of ["thread/start", "thread/resume", "thread/fork"]) {
+  test("v4 separates role from input on " + method, async t => {
+    const h = harness({ manageThread: p => !p.remote, prepareThread: lunaThreadParams, planTurn: planLunaTurn }, lunaModels);
+    t.after(() => h.proxy.close());
+    const params = { cwd: "project", sandbox: "read-only", ...(method === "thread/start" ? {} : {threadId:"old"}) };
+    h.proxy.client({id: 20, method, params});
+    await tick();
+    assert.deepEqual(h.backend.find(m => m.method === "config/read").params, {cwd:"project", includeLayers:false});
+    const open = h.backend.at(-1);
+    assert.deepEqual(open.params, {...params, developerInstructions:"global instruction\n\n" + TRIAGE_INSTRUCTIONS});
+    h.proxy.backend({id:open.id, result:{thread:{id:"same", turns:[]}}});
+    const input = [part("Проверь"), {type:"localImage", path:"image.png"}];
+    h.start(1, {input, approvalPolicy:"never", clientUserMessageId:"u",
+      collaborationMode:{mode:"default",settings:{developer_instructions:"mode"}}});
+    await tick();
+    const first = h.submitted()[0].params;
+    assert.deepEqual(first.input, [...input, part(DISPATCH_NOTE)]);
+    assert.equal(first.model, DEFAULT_MODELS.cheap);
+    assert.equal(first.effort, "medium");
+    assert.deepEqual(displayItem({type:"userMessage",content:first.input}).content, input);
+    h.ack();
+    h.proxy.backend({method:"item/completed", params:{threadId:"same", turnId:"turn",
+      item:{type:"agentMessage", text:"Передаю задачу в Sol."}}});
+    h.complete(); h.complete(); await tick();
+    assert.equal(h.submitted().length, 2);
+    const second = h.submitted()[1].params;
+    assert.equal(second.threadId, "same");
+    assert.equal(second.model, DEFAULT_MODELS.standard);
+    assert.equal(second.approvalPolicy, "never");
+    assert.equal(second.collaborationMode.settings.developer_instructions, "mode");
+    assert.equal(second.clientUserMessageId, undefined);
+    assert.deepEqual(second.input, [part(CONTINUATION)]);
+    h.ack(1,"next"); h.complete("next");
+    await tick();
+    assert.equal(h.submitted().length, 2);
+  });
+}
+
+test("v4 falls back to local rules when instructions cannot be read", async t => {
+  const h = harness({manageThread:()=>true, prepareThread:async()=>{ throw Error("offline"); }, planTurn:planLunaTurn});
+  t.after(() => h.proxy.close());
+  h.proxy.client({id:20, method:"thread/start",params:{cwd:"project"}});
+  await tick();
+  const open = h.backend.at(-1);
+  assert.deepEqual(open.params, {cwd:"project"});
+  h.proxy.backend({id:open.id,result:{thread:{id:"same"}}});
+  h.start(); await tick();
+  assert.equal(h.classifications.length, 1);
+  assert.equal(h.submitted()[0].params.input.length, 1);
+  assert.equal(h.metadata.at(-1).fallback, true);
+});
+
+test("v4 leaves remote sessions, explicit routes and schemas alone", async t => {
+  const h = harness({ manageThread:p=>!p.remote, prepareThread:lunaThreadParams, planTurn:planLunaTurn }, lunaModels);
+  t.after(() => h.proxy.close());
+  h.proxy.client({id:20, method:"thread/start", params:{remote:true}});
+  assert.deepEqual(h.backend.map(m => m.method), ["initialized", "thread/start"]);
+  assert.deepEqual(h.backend.at(-1).params, {remote:true});
+  for (const [prefix, model, effort] of [
+    ["Луна", "cheap", "low"], ["Luna", "cheap", "low"], ["Сол", "standard", "medium"],
+    ["Sol", "standard", "medium"], ["Астра", "hard", "high"], ["Astra", "hard", "high"],
+  ]) {
+    const plan = planLunaTurn({}, prefix + ": проверь");
+    assert.equal(plan.note, undefined);
+    assert.equal(plan.route.model, DEFAULT_MODELS[model]);
+    assert.equal(plan.route.effort, effort);
+  }
+  assert.equal(planLunaTurn({outputSchema:{}}, "Проверь").note, undefined);
+  const literal = {type:"userMessage", content:[part(DISPATCH_NOTE)]};
+  assert.deepEqual(displayItem(literal), literal);
+});
+
+for (const reason of ["tool", "steer", "interrupt", "failed", "commentary", "extra text"]) {
+  test("v4 prevents a second submission after " + reason, async t => {
+    const h = harness({planTurn:planLunaTurn}, lunaModels);
+    t.after(() => h.proxy.close());
+    h.start(); await tick(); h.ack();
+    const ids = {threadId:"same", turnId:"turn"};
+    if (reason === "tool") h.proxy.backend({method:"item/started",params:{...ids,item:{type:"commandExecution"}}});
+    if (reason === "steer" || reason === "interrupt") h.proxy.client({id:2, method:"turn/"+reason,params:ids});
+    h.proxy.backend({method:"item/completed", params:{...ids, item:{type:"agentMessage",
+      phase: reason === "commentary" ? reason : "final_answer",
+      text:"Передаю задачу в Astra." + (reason === "extra text" ? " ok" : "")}}});
+    h.proxy.backend({method:"turn/completed", params:{threadId:"same", turn:{id:"turn",status:reason==="failed"?"failed":"completed"}}});
+    await tick();
+    assert.equal(h.submitted().length, 1);
+  });
 }
 
 test("route only overrides model/effort; same thread, safety/input and unknown fields survive", async (t) => {

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { startDesktopHost } from "./desktop-host.js";
 
 import { routeTask } from "./router.js";
-import { planLunaTurn } from "./luna-dispatch.js";
+import { lunaThreadParams, planLunaTurn } from "./luna-dispatch.js";
                                        
 
 try {
@@ -19,12 +19,15 @@ try {
     if (!process.env.JEV_DESKTOP_LOG || entry.event !== "route-selected") return;
     const chat = createHash("sha256").update(entry.threadId).digest("hex").slice(0, 12);
     const line = [new Date().toISOString(), entry.model, entry.effort, entry.source,
-      "chat=" + chat, "router=" + process.pid].join("  ");
+      "chat=" + chat, "router=" + process.pid,
+      ...(entry.source === "luna-first" ? ["triage=v4"] : []),
+      ...(entry.fallback ? ["triage=config-unavailable"] : [])].join("  ");
     try { appendFileSync(process.env.JEV_DESKTOP_LOG, line + "\r\n"); } catch {}
   };
   metadata({ event: "proxy-started", router, mode });
   const host = startDesktopHost({ project, executable, args: process.argv.slice(2), env: process.env, input: process.stdin, output: process.stdout,
     manual: router === "manual",
+    prepareThread: router === "luna" ? lunaThreadParams : undefined,
     planTurn: router === "luna" ? (params, task) => planLunaTurn(params, task, models) : undefined,
     manageThread: (p) => !p.remote && !p.remoteUrl,
     

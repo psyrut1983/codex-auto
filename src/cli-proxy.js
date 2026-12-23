@@ -46,7 +46,7 @@ export class CliProxy {
           initialized = false;
           closed = false;
           models              = [];
-          managed = new Set        ();
+          managed = new Map();
           prepared                ;
           usageTotals = new Map                     ();
           timedTurns = new Map                    ();
@@ -161,6 +161,17 @@ export class CliProxy {
       }
       if (this.options.manageThread && !this.options.manageThread(scope)) { this.forward(message, false, undefined, restoreVersion); return; }
       if (!this.initialized) throw new Error("Initialize first");
+      if (this.options.prepareThread) {
+        try {
+          const params = await this.options.prepareThread(p, () =>
+            this.internal("config/read", { includeLayers: false, ...(scope.cwd ? { cwd: scope.cwd } : {}) }));
+          message = { ...message, params };
+        } catch {
+          // Keep manual prefixes and local rules without replacing unknown instructions.
+          this.forward(message, "rules", undefined, restoreVersion);
+          return;
+        }
+      }
       this.forward(message, true, undefined, restoreVersion);
       return;
     }
@@ -189,7 +200,8 @@ export class CliProxy {
       let params = p;
       if (!this.options.manual) {
         const context = (this.recent.get(thread) ?? []).map((text, i) => `${i + 1}. ${text}`).join("\n");
-        const plan = this.options.planTurn?.(p, task);
+        const fallback = this.managed.get(thread) === "rules";
+        const plan = fallback ? undefined : this.options.planTurn?.(p, task);
         const route = plan?.route ?? await this.abortable(this.options.route(task || "[Non-text user input]", context, signal, ms => state.timing?.jevRequest(ms)), signal);
         state.timing?.selected(route);
         if (!canRouteTo(this.models, route)) throw new Error("Unavailable model/effort");
@@ -198,7 +210,7 @@ export class CliProxy {
           params.input = [...p.input, { type: "text", text: plan.note, text_elements: [] }];
           state.handoff = { select: plan.handoff, original: p, answers: new Map() };
         }
-        this.options.metadata?.({ event: "route-selected", threadId: thread, model: route.model, effort: route.effort, tier: route.tier, source: route.source });
+        this.options.metadata?.({ event: "route-selected", threadId: thread, model: route.model, effort: route.effort, tier: route.tier, source: route.source, fallback });
       }
       signal.throwIfAborted();
       if (this.closed || this.turns.get(thread) !== state) return;
@@ -409,7 +421,7 @@ export class CliProxy {
     if (["thread/start", "thread/resume", "thread/fork"].includes(pending.method) && !message.error && message.result?.thread?.id) {
       const id = message.result.thread.id;
       if (pending.method === "thread/start" && this.options.timing) this.usageTotals.set(id, zeroTokens());
-      if (pending.managed) this.managed.add(id); else this.managed.delete(id);
+      if (pending.managed) this.managed.set(id, pending.managed); else this.managed.delete(id);
       this.options.metadata?.({ event: pending.managed ? "thread-managed" : "thread-bypassed", threadId: id });
     }
     if (["thread/resume", "thread/fork"].includes(pending.method)) {

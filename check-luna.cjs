@@ -50,12 +50,13 @@ createInterface({ input: child.stdout }).on("line", line => {
   }
 });
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-const timer = setTimeout(() => { console.error("Verification timed out"); process.exitCode = 1; child.kill(); }, 120000);
+const timer = setTimeout(() => { console.error("Verification timed out"); process.exitCode = 1; child.kill(); }, 240000);
 child.on("exit", () => clearTimeout(timer));
 async function check(threadId, text, expected, answerMatch) {
   const entries = () => readFileSync(log,"utf8").trim().split(/\r?\n/).filter(Boolean);
   const start = entries().length, turnStart = turns.length;
-  await ask("turn/start", { threadId, input:[{ type:"text", text, text_elements:[] }] });
+  await ask("turn/start", { threadId, input:[{ type:"text", text, text_elements:[] }],
+    collaborationMode: {mode:"default", settings:{model:"gpt-6-luna", developer_instructions:null}} });
   for (let attempt = 0; turns.length < turnStart + expected.length && attempt < 240; attempt++) {
     await wait(250);
     if (turns.length === turnStart + 1 && expected.length === 2 &&
@@ -66,7 +67,16 @@ async function check(threadId, text, expected, answerMatch) {
   const completed = turns.slice(turnStart);
   console.log(JSON.stringify({text, routes, turns: completed.map(x=>[x.turn.status, answers.get(x.turn.id)?.slice(0,200)])}));
   const rows = entries().slice(start);
-  if (!text.includes(": ответь")) assert.match(rows[0], /gpt-6-luna\s+medium\s+luna-first/);
+  if (expected.length === 2 || expected[0] === "gpt-6-luna" && !text.startsWith("Луна:")) {
+    assert.match(rows[0] ?? "", /gpt-6-luna\s+medium\s+luna-first\s+.*triage=v4/);
+  } else {
+    assert.match(rows[0] ?? "", /\s+rules\s/);
+  }
+  if (expected.length === 2) {
+    assert.match(rows[1] ?? "", /\s+luna-handoff\s/);
+    assert.equal(answers.get(completed[0].turn.id).trim(), expected[1] === "gpt-6.2-sol"
+      ? "Передаю задачу в Sol." : "Передаю задачу в Astra.");
+  }
   assert.deepEqual(routes, expected);
   assert.equal(completed.length, expected.length);
   assert.ok(completed.every(x => x.threadId === threadId && x.turn.status === "completed"));
@@ -78,7 +88,8 @@ async function check(threadId, text, expected, answerMatch) {
   const {thread} = await ask("thread/start",{cwd:__dirname,ephemeral:true,sandbox:"read-only",approvalPolicy:"never"});
   const luna="gpt-6-luna",sol="gpt-6.2-sol",astra="gpt-6.3-astra";
   await check(thread.id,"Переведи «Доброе утро» на английский. Ответь только переводом.",[luna],/good morning/i);
-  await check(thread.id,"Напиши пример реализации Python функции для выделения уникальных значений с сохранением порядка и обработкой невалидного ввода. Приведи короткий тест. Ответь не более чем 12 строками.",[luna,sol],/def\s/);
+  await check(thread.id,"Напиши пример реализации Python функции unique_27 для выделения уникальных значений с сохранением порядка и обработкой невалидного ввода. Приведи короткий тест. Ответь не более чем 12 строками.",[luna,sol],/def\s+unique_27/);
+  await check(thread.id,"Как называлась функция в предыдущем ответе? Ответь только именем.",[luna],/unique_27/);
   await check(thread.id,"Спроектируй архитектуру распределённой системы бронирования с failover между регионами, идемпотентностью и гарантией отсутствия двойной брони. Дай краткую архитектурную записку в четырёх пунктах.",[luna,astra],/регион/i);
   for (const [prefix,model] of [["Луна",luna],["Sol",sol],["Астра",astra]]) {
     await check(thread.id,prefix+": ответь только числом 42",[model],/42/);
